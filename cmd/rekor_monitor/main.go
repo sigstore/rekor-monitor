@@ -266,16 +266,6 @@ func (l RekorV2MonitorLogic) IdentitySearch(ctx context.Context, monitoredValues
 	return rekor_v2.IdentitySearch(ctx, l.rekorShards, l.latestShardOrigin, monitoredValues, startIndex, endIndex, opts...)
 }
 
-func getRekorVersion(allRekorServices []root.Service, serverURL string) uint32 {
-	rekorVersion := uint32(1)
-	for _, service := range allRekorServices {
-		if serverURL == service.URL {
-			rekorVersion = service.MajorAPIVersion
-		}
-	}
-	return rekorVersion
-}
-
 // This main function performs a periodic identity search.
 // Upon starting, any existing latest snapshot data is loaded and the function runs
 // indefinitely to perform identity search for every time interval that was specified.
@@ -298,9 +288,13 @@ func mainWithReturn() int {
 	if err != nil {
 		log.Fatal(err)
 	}
-	signingConfig, err := root.GetSigningConfig(tufClient)
-	if err != nil {
+	signingConfigs, err := rekor_v2.GetSigningConfigs(tufClient)
+	if len(signingConfigs) == 0 {
 		log.Fatal(err)
+	}
+	signingConfig, rekorVersion, listed := rekor_v2.SelectSigningConfig(signingConfigs, flags.ServerURL)
+	if !listed && err != nil {
+		log.Printf("warning: %s is not listed in the signing configurations read, so Rekor v1 is assumed; not read: %v", flags.ServerURL, err)
 	}
 
 	newCARootsFile, newCAIntermediatesFile, cleanupTrustedCAs, err := rmutil.ConfigureTrustedCAs(config.CARootsFile, config.CAIntermediatesFile, trustedRoot)
@@ -312,7 +306,6 @@ func mainWithReturn() int {
 	defer cleanupTrustedCAs()
 
 	allRekorServices := signingConfig.RekorLogURLs()
-	rekorVersion := getRekorVersion(allRekorServices, flags.ServerURL)
 	if flags.LogInfoFile == "" {
 		logInfoFileName := fmt.Sprintf("%s.v%d.txt", logInfoFileNamePrefix, rekorVersion)
 		flags.LogInfoFile = logInfoFileName
