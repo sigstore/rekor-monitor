@@ -17,9 +17,11 @@ package v2
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sigstore/rekor-monitor/pkg/tiles"
@@ -66,11 +68,82 @@ func RefreshSigningConfig(tufClient *tuf.Client) (*root.SigningConfig, error) {
 		return nil, fmt.Errorf("error refreshing TUF client: %v", err)
 	}
 
-	signingConfig, err := root.GetSigningConfig(tufClient)
-	if err != nil {
-		return nil, fmt.Errorf("error getting SigningConfig target: %v", err)
+	signingConfigs, err := GetSigningConfigs(tufClient)
+	if len(signingConfigs) == 0 {
+		return nil, err
+	}
+	signingConfig, ok := signingConfigWithV2Shards(signingConfigs)
+	if !ok && err != nil {
+		return nil, fmt.Errorf("no signing configuration read lists a Rekor v2 shard: %w", err)
 	}
 	return signingConfig, nil
+}
+
+// SigningConfigRekorV2Target is the TUF target in which the public Sigstore instance lists its Rekor v2 shards.
+// The default target, signing_config.v0.2.json, lists only its Rekor v1 log.
+const SigningConfigRekorV2Target = "signing_config_rekor_v2.v0.2.json"
+
+// signingConfigTarget is the default target, the one root.GetSigningConfig reads.
+const signingConfigTarget = "signing_config.v0.2.json"
+
+// GetSigningConfigs reads the signing configurations from the TUF repository: SigningConfigRekorV2Target first, then
+// the default target. A repository may publish only one of them, so it returns every configuration it could read,
+// and an error naming each target it could not read (nil when it read both). The error alone is fatal only when no
+// configuration was read; callers report it when what they need is missing from the configurations read.
+func GetSigningConfigs(tufClient *tuf.Client) ([]*root.SigningConfig, error) {
+	return readSigningConfigs(tufClient.GetTarget)
+}
+
+func readSigningConfigs(getTarget func(string) ([]byte, error)) ([]*root.SigningConfig, error) {
+	var signingConfigs []*root.SigningConfig
+	var errs []error
+	for _, target := range []string{SigningConfigRekorV2Target, signingConfigTarget} {
+		b, err := getTarget(target)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("error getting %s target: %w", target, err))
+			continue
+		}
+		signingConfig, err := root.NewSigningConfigFromJSON(b)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("error parsing %s target: %w", target, err))
+			continue
+		}
+		signingConfigs = append(signingConfigs, signingConfig)
+	}
+	return signingConfigs, errors.Join(errs...)
+}
+
+// SelectSigningConfig returns the first signing configuration that lists serverURL as a Rekor log, that log's major
+// API version, and true. When none lists it, it returns the last configuration (the default target's, when read),
+// version 1 and false. signingConfigs must not be empty.
+func SelectSigningConfig(signingConfigs []*root.SigningConfig, serverURL string) (*root.SigningConfig, uint32, bool) {
+	for _, signingConfig := range signingConfigs {
+		for _, service := range signingConfig.RekorLogURLs() {
+			if service.URL == serverURL {
+				return signingConfig, service.MajorAPIVersion, true
+			}
+		}
+	}
+	return signingConfigs[len(signingConfigs)-1], 1, false
+}
+
+// signingConfigWithV2Shards returns the first signing configuration that lists a Rekor v2 log and true, or the first
+// configuration and false. signingConfigs must not be empty.
+func signingConfigWithV2Shards(signingConfigs []*root.SigningConfig) (*root.SigningConfig, bool) {
+	for _, signingConfig := range signingConfigs {
+		for _, service := range signingConfig.RekorLogURLs() {
+			if service.MajorAPIVersion == 2 {
+				return signingConfig, true
+			}
+		}
+	}
+	return signingConfigs[0], false
+}
+
+// shardReadURL returns the base URL of a shard's checkpoint and tiles: rekor-tiles serves them under /api/v2
+// (/api/v2/checkpoint, /api/v2/tile/...), while the signing configuration lists the shard's bare URL.
+func shardReadURL(serviceURL string) string {
+	return strings.TrimSuffix(serviceURL, "/") + "/api/v2"
 }
 
 func filterV2Shards(rekorServices []root.Service) []root.Service {
@@ -164,7 +237,8 @@ func GetRekorShards(ctx context.Context, trustedRoot *root.TrustedRoot, rekorSer
 		if latestShardOrigin == "" {
 			latestShardOrigin = origin
 		}
-		parsedURL, err := url.Parse(service.URL)
+		readURL := shardReadURL(service.URL)
+		parsedURL, err := url.Parse(readURL)
 		if err != nil {
 			return nil, "", fmt.Errorf("error parsing Rekor url: %v", err)
 		}
@@ -174,7 +248,7 @@ func GetRekorShards(ctx context.Context, trustedRoot *root.TrustedRoot, rekorSer
 			return nil, "", err
 		}
 
-		rekorClient, err := read.NewReader(service.URL, origin, verifier, clientOpts...)
+		rekorClient, err := read.NewReader(readURL, origin, verifier, clientOpts...)
 		if err != nil {
 			return nil, "", fmt.Errorf("getting Rekor client: %v", err)
 		}
