@@ -16,13 +16,24 @@ package v1
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/asn1"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 
 	google_asn1 "github.com/google/certificate-transparency-go/asn1"
 
 	ct "github.com/google/certificate-transparency-go"
+	ctclient "github.com/google/certificate-transparency-go/client"
+	"github.com/google/certificate-transparency-go/jsonclient"
+	"github.com/google/certificate-transparency-go/tls"
 	"github.com/google/certificate-transparency-go/x509"
 	"github.com/google/certificate-transparency-go/x509/pkix"
 	"github.com/sigstore/rekor-monitor/pkg/identity"
@@ -373,5 +384,97 @@ func TestMatchedIndices(t *testing.T) {
 		if len(failedEntries) > 0 {
 			t.Errorf("received failed entries: %v", failedEntries)
 		}
+	}
+}
+
+// pagedLeaf returns valid LeafInput/ExtraData bytes for a minimal, self-signed
+// X.509 CT leaf. The certificate is not inspected; only the count and order
+// of entries GetCTLogEntries returns are.
+func pagedLeaf(t *testing.T, timestamp uint64) ct.LeafEntry {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1)}, &x509.Certificate{SerialNumber: big.NewInt(1)}, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := ct.CreateX509MerkleTreeLeaf(ct.ASN1Cert{Data: der}, timestamp)
+	leafInput, err := tls.Marshal(*leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraData, err := tls.Marshal(ct.CertificateChain{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ct.LeafEntry{LeafInput: leafInput, ExtraData: extraData}
+}
+
+// pagedCTServer serves get-entries for a log of n entries, returning at most
+// pageSize of them per request and fewer at the end of the requested range,
+// as RFC 6962 section 4.6 allows.
+func pagedCTServer(t *testing.T, n, pageSize int) *httptest.Server {
+	t.Helper()
+	entries := make([]ct.LeafEntry, n)
+	for i := range entries {
+		entries[i] = pagedLeaf(t, uint64(i))
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		end, _ := strconv.Atoi(r.URL.Query().Get("end"))
+		if end >= n {
+			end = n - 1
+		}
+		if end-start+1 > pageSize {
+			end = start + pageSize - 1
+		}
+		resp := ct.GetEntriesResponse{Entries: entries[start : end+1]}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Fatal(err)
+		}
+	}))
+}
+
+func TestGetCTLogEntriesPagesThroughTheWholeRange(t *testing.T) {
+	hs := pagedCTServer(t, 10, 3)
+	defer hs.Close()
+	logClient, err := ctclient.New(hs.URL, http.DefaultClient, jsonclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := GetCTLogEntries(context.Background(), logClient, 0, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 10 {
+		t.Fatalf("got %d entries, want 10", len(entries))
+	}
+	for i, e := range entries {
+		if e.Index != int64(i) {
+			t.Errorf("entry %d has index %d", i, e.Index)
+		}
+	}
+}
+
+func TestGetCTLogEntriesSingleUnfilledPage(t *testing.T) {
+	// A page that comes back short of what was asked for, with nothing left
+	// to fetch after it, must not be mistaken for a sign to keep paging.
+	hs := pagedCTServer(t, 3, 10)
+	defer hs.Close()
+	logClient, err := ctclient.New(hs.URL, http.DefaultClient, jsonclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := GetCTLogEntries(context.Background(), logClient, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3", len(entries))
 	}
 }
