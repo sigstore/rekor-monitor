@@ -17,7 +17,7 @@ package notifications
 import (
 	"context"
 
-	"github.com/mailgun/mailgun-go/v4"
+	"github.com/mailgun/mailgun-go/v5"
 )
 
 // MailgunNotificationInput extends the NotificationPlatform interface to support
@@ -36,9 +36,9 @@ func (mailgunNotificationInput MailgunNotificationInput) Send(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	mg := mailgun.NewMailgun(mailgunNotificationInput.MailgunDomainName, mailgunNotificationInput.MailgunAPIKey)
-	email := mailgun.NewMessage(mailgunNotificationInput.SenderEmailAddress, subject, "", mailgunNotificationInput.RecipientEmailAddress)
+	mg := mailgun.NewMailgun(mailgunNotificationInput.MailgunAPIKey)
+	email := mailgun.NewMessage(mailgunNotificationInput.MailgunDomainName, mailgunNotificationInput.SenderEmailAddress, subject, "", mailgunNotificationInput.RecipientEmailAddress)
 	email.SetHTML(emailHTMLBody)
-	_, _, err = mg.Send(ctx, email)
+	_, err = mg.Send(ctx, email)
 	return err
 }
