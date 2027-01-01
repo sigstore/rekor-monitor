@@ -26,10 +26,22 @@ import (
 	"github.com/sigstore/rekor-monitor/pkg/util/file"
 )
 
+// GetCTLogEntries returns every entry in [startIndex, endIndex] (both
+// inclusive). A CT log may return fewer entries than asked for one request,
+// per RFC 6962 section 4.6, so this pages from where the last response left
+// off until the whole range has been read.
 func GetCTLogEntries(ctx context.Context, logClient *ctclient.LogClient, startIndex int64, endIndex int64) ([]ct.LogEntry, error) {
-	entries, err := logClient.GetEntries(ctx, startIndex, endIndex)
-	if err != nil {
-		return nil, fmt.Errorf("error retrieving certificate transparency log entries: %v", err)
+	var entries []ct.LogEntry
+	for next := startIndex; next <= endIndex; {
+		page, err := logClient.GetEntries(ctx, next, endIndex)
+		if err != nil {
+			return nil, fmt.Errorf("error retrieving certificate transparency log entries: %v", err)
+		}
+		if len(page) == 0 {
+			return nil, fmt.Errorf("error retrieving certificate transparency log entries: log returned no entries for [%d, %d]", next, endIndex)
+		}
+		entries = append(entries, page...)
+		next += int64(len(page))
 	}
 	return entries, nil
 }
